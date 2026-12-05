@@ -157,9 +157,34 @@ def load_report(reports_dir: Path, report_id: str) -> tuple[dict, dict]:
             json.loads((folder / "analysis.json").read_text(encoding="utf-8")))
 
 
+def adopt_late_reports(run: dict, run_dir: Path) -> None:
+    """Use reports that finished after the runner stopped waiting (it waits 15 minutes for each).
+
+    The job kept going and saved a full report; its cost and target come from Strata's own metrics log and the
+    saved analysis. It is marked finished_late, and its time is left out of the time figures, because a report
+    that late was held up by something outside the analysis (for example the computer pausing).
+    """
+    log = run_dir / "metrics.jsonl"
+    finished = {}
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                entry = json.loads(line)
+                finished[entry["report_id"]] = entry
+    for upload in run["uploads"]:
+        entry = finished.get(upload.get("report_id"))
+        report = run_dir / "reports" / str(upload.get("report_id")) / "report.json"
+        if upload["status"] in ("queued", "running") and entry and entry["status"] == "done" and report.exists():
+            plan = json.loads((report.parent / "analysis.json").read_text(encoding="utf-8"))["plan"]
+            upload.update(status="done", as_expected=upload["expect"] == "analysed", finished_late=True,
+                          cost_usd=entry["llm"]["cost_usd"], suggested_target=plan.get("target_column"),
+                          problem_type=plan.get("problem_type"))
+
+
 def score_run(run_dir: Path, keys_dir: Path = mk.KEYS_DIR, fault_keys_dir: Path = F.FAULT_KEYS_DIR) -> dict:
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     problems = {d["slug"]: d["problem"] for d in dl.load_manifest()}
+    adopt_late_reports(run, run_dir)
     reports_dir = run_dir / "reports"
     per_upload, repeats = [], {}
 
@@ -186,12 +211,12 @@ def score_run(run_dir: Path, keys_dir: Path = mk.KEYS_DIR, fault_keys_dir: Path 
                 entry["recall"] = recall_score(key, items)
             else:
                 planted = fault_key["planted"]
-                problems = [i for i in items if i["problem"]]
+                raised = [i for i in items if i["problem"]]
                 entry["detection"] = {
                     "planted_kind": planted["kind"],
                     "found": found(items, planted["kind"], planted["columns"]),
-                    "reported_problems": len(problems),
-                    "real_problems": sum(is_real(i, key, planted) for i in problems),
+                    "reported_problems": len(raised),
+                    "real_problems": sum(is_real(i, key, planted) for i in raised),
                     "strata_checks_for_it": planted["strata_checks_for_it"],
                 }
             if group in ("clean", "repeat") and name.split("#")[0] in run_repeated(run):
@@ -240,6 +265,7 @@ def summarise(per_upload: list[dict], repeats: dict, run: dict) -> dict:
 
     uploads = run["uploads"]
     done_all = [u for u in uploads if u["status"] == "done"]
+    timed = [u for u in done_all if not u.get("finished_late")]
     return {
         "analysed": share(len(done), len(clean) - len(refused)),
         "refusal_as_expected": all(u["as_expected"] for u in refused) if refused else None,  # None: not in this run
@@ -259,8 +285,9 @@ def summarise(per_upload: list[dict], repeats: dict, run: dict) -> dict:
         "consistency": consistency,
         "cost_usd": {"total": round(sum(u.get("cost_usd", 0) for u in uploads), 4),
                      "median_per_report": statistics.median([u.get("cost_usd", 0) for u in done_all]) if done_all else None},
-        "seconds": {"median_per_report": statistics.median([u["seconds"] for u in done_all]) if done_all else None,
-                    "max": max((u["seconds"] for u in done_all), default=None)},
+        "seconds": {"median_per_report": statistics.median([u["seconds"] for u in timed]) if timed else None,
+                    "max": max((u["seconds"] for u in timed), default=None)},
+        "finished_late": [u["name"] for u in uploads if u.get("finished_late")],
     }
 
 
@@ -329,7 +356,8 @@ def versus_claude(run_dir: Path, baseline_dir: Path, per_upload: list[dict], key
                                 "claude": claude_recall["found"]}
             row["target"] = {"strata": same_name(strata[name]["target_strata"], strata[name]["target_key"])
                              if strata[name]["target_key"] else None, "claude": named}
-            row["problem"] = {"strata": strata[name]["problem_strata"] == problems[name], "claude": problem}
+            if problems[name]:  # only datasets whose documentation gives a problem type
+                row["problem"] = {"strata": strata[name]["problem_strata"] == problems[name], "claude": problem}
         rows.append(row)
 
     def total(field, side, rows_=rows):

@@ -74,7 +74,11 @@ def strata_text(report: dict) -> str:
 
 
 def findings_text(report: dict) -> str:
-    lines = [f"**{i['headline']}** {i['detail']}" for i in report.get("insights", [])]
+    """Everything the report's reader is told about the data: notes on reading the file, the "Spotted in your
+    data" flags, then the insights (or the tools' own findings)."""
+    lines = [f"- {note if isinstance(note, str) else json.dumps(note)}" for note in report.get("loading_notes") or []]
+    lines += [f"- {flag['column']}: {flag['detail']}" for flag in (report.get("plan") or {}).get("flags", [])]
+    lines += [f"**{i['headline']}** {i['detail']}" for i in report.get("insights", [])]
     lines += [f"- {f['text']}" for f in report.get("findings", [])]
     return "\n".join(lines)
 
