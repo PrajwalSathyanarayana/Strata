@@ -120,13 +120,13 @@ target is part of the test.
 | Refusing an oversized file | A clear "file too large" answer, nothing spent | Household Power (127 MB) | expected HTTP 413 |
 | Target suggestion | Does Strata pick the same target as the dataset's documentation? | 21 datasets with a target | exact match |
 | Problem type | Classification, regression or grouping, correctly named | 21 datasets with a target + Wholesale Customers | exact match |
-| Must-find recall | Share of the answer key's facts the report mentions | 24 datasets | matched by column and kind |
-| Number accuracy | Every number quoted in the report agrees with pandas | 24 datasets | DeepEval FaithfulnessMetric (Claude Haiku as judge) |
+| Must-find recall | Share of the answer key's facts the report mentions | 24 datasets (rule); 12 comparison datasets, both sides (fact check) | the exact-name rule below for Strata alone; the blind fact check (Claude Haiku, quotes verified) for Strata vs Claude |
+| Number accuracy | Every claim in the report's findings agrees with the facts pandas computed (the analysis tools' summaries) | 24 datasets; Claude's findings on the 12 comparison datasets, against the same facts | DeepEval FaithfulnessMetric (Claude Haiku as judge) |
 | Insight quality | Useful, specific, plain-language insights | 24 datasets | DeepEval G-Eval rubric (Claude Haiku as judge) |
-| Problem detection | Planted problems reported (recall) and reported problems that are real (precision), F1 | 10 fault copies | compared with each copy's planted problem |
-| Consistency | The same file gives the same target, problem type and main findings | Titanic, Adult, Wine Quality, Bike Sharing, Air Quality: 3 runs each | agreement across runs |
+| Planted problems found | Does the report state the planted problem? | 10 fault copies, both sides | the blind fact check |
+| Consistency | The same file gives the same target, problem type and main findings | Titanic, Adult, Wine Quality, Bike Sharing, Air Quality: 3 runs each, both sides | same target and type; overlap of the facts stated (blind fact check) |
 | Strata vs Claude | Which report would an analyst rather have? | the 12 marked datasets | DeepEval Arena G-Eval, blind, both orders: a win counts only if both orders agree |
-| Judge check | Does the judge agree with a person? | 15 blinded pairs from the comparison | agreement % and Cohen's kappa |
+| Judge check | Does the fact-check judge agree with a person? | 20 of its answers, half yes and half no | agreement % and Cohen's kappa |
 | Cost and time | Dollars and seconds per report | every run | Strata's own measurements |
 
 **The comparison.** The baseline is Claude Opus with its code-execution tool, given the same file and asked for an
@@ -134,8 +134,21 @@ analysis report: "Claude as a data analyst with Python", which is what a chat as
 (Claude Haiku) sees the two reports as A and B without knowing which is Strata's; every pair is judged twice with
 the order swapped, so a win needs both orders to agree.
 
-**The human check.** Before seeing any results, a person picks the better report (or a tie) in 15 blinded pairs.
-If the judge agrees poorly, its rubric is revised, frozen, and re-run on fresh pairs.
+**The matching rule.** A fact counts as found when a single statement in the report (an insight, a finding, a
+flag, a caution or a loading note) names the fact's column, both columns for a relationship, and uses words of
+the fact's kind, such as "missing" or "gaps" for missing values. The rule is fixed in `eval/score.py`, so
+anyone scoring the same reports gets the same numbers; how well the report is worded is the judge's job.
+
+**Claude scored by the same rules.** The baseline also gets the 10 fault copies, and its reports are scored
+with the same answer keys and matching rule as Strata's: must-find recall, target, problem type and fault
+detection on the same files, plus cost and time. The blind comparison judges the writing; these measure
+what each report actually catches.
+
+**The human check.** A person checked 20 of the fact-check judge's answers (10 yes, 10 no, picked at random),
+reading each report named by A or B only, and the agreement is reported with Cohen's kappa. The judge's
+rubric was not changed after the check.
+
+The measured results are in **[RESULTS.md](RESULTS.md)**.
 
 ## Reproducing it
 
@@ -146,7 +159,18 @@ python -m eval.download        # the 24 downloadable files, each checked against
                                # Titanic: save Titanic-Dataset.csv from its Kaggle page as eval/data/Titanic-Dataset.csv
 python -m eval.make_keys       # the answer keys (about 10 minutes, nearly all reading Online Retail)
 python -m eval.faults          # the 10 fault copies and their keys
+
+python -m eval.run --dry       # free: checks the setup with a stand-in for the AI (reports fall back to the tools' own lines)
+python -m eval.run --live --confirm       # paid: Strata on all 45 uploads
+python -m eval.baseline --show-prompt     # free: exactly what Claude is sent
+python -m eval.baseline --live --confirm  # paid: the Claude baseline on the 12 comparison datasets + 10 fault copies
+python -m eval.score          # free: scores the latest Strata run, and Claude's reports with the same rules
+
+pip install -r eval/requirements.txt     # DeepEval, for the judge only
+python -m eval.judge --strata-run eval/runs/<when>-live --baseline-run eval/runs/<when>-baseline --live --confirm
 ```
+
+Paid steps need a Claude API key (`ANTHROPIC_API_KEY`) and stop unless `--confirm` is given.
 
 `python -m eval.download --check` and `python -m eval.faults --check` confirm the files match, byte for byte.
 The data, the answer keys and the run results stay on your machine (they are rebuilt exactly by the commands
