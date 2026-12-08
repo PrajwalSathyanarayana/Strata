@@ -108,7 +108,7 @@ Penguins, and Titanic), not on data made up to suit it:
 |---|---|---|
 | Must-find facts stated, 12 datasets (blind fact check) | **83.6%** (56/67) | 52.2% (35/67) |
 | Same facts across 3 runs of a file (overlap, 1.0 = identical) | **0.947** | 0.640 |
-| Number accuracy (DeepEval Faithfulness, 11 files) | **0.989** | 0.974 |
+| Number accuracy (DeepEval Faithfulness, 11 files; a tie) | 0.989 | 0.974 |
 | Documented target found without being told | **9/9** | 8/9 |
 | Planted problems stated, 10 fault copies | 8/10 | **10/10** |
 | Preferred in a blind side-by-side judgement, 12 pairs | 0 | **8** (4 ties) |
