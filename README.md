@@ -7,8 +7,9 @@
 Upload a CSV or Excel file and get a data science report: exploratory analysis, anomaly detection, charts,
 plain-language insights, what to test next and which models to try, as a web page, a PDF and a re-check notebook.
 
-> Status: the analysis engine and accounts are complete and tested. The website is being built; deployment follows.
-> A live link will be added here once the site is up.
+> Status: v1.0.0. The analysis engine, accounts, website and evaluation are complete and tested.
+>
+> **Live site: [strata-phi-neon.vercel.app](https://strata-phi-neon.vercel.app/)**
 
 ## What a report contains
 
@@ -85,6 +86,39 @@ flowchart LR
 - **Private by default:** each user sees only their own reports, and downloads use links that expire after an hour.
 - **Safe to run in public:** report limits per user and a monthly spending cap.
 
+## Evaluation
+
+Strata is measured on **25 real, openly licensed datasets** (23 from the UCI Machine Learning Repository, Palmer
+Penguins, and Titanic), not on data made up to suit it:
+
+- **Answer keys worked out by pandas** with fixed rules written before any Strata run, plus quirks stated in each
+  dataset's own documentation (such as `-200` meaning missing in Air Quality), each checked on the file
+- **10 fault copies:** real files with one known problem planted (missing values, placeholders, typing-slip
+  outliers, mixed units, a copy of the target, a rare outcome, day-first dates, duplicate rows, and more), two of
+  them problems Strata has no check for, so the test isn't built around the tool
+- **What is scored:** reading each file correctly, refusing an oversized file, finding the target without being
+  told it, the facts a good report must mention, planted problems found, consistency across repeated runs,
+  number accuracy and insight quality (DeepEval, with Claude Haiku as judge), and cost and time
+- **A blind comparison** with Claude Opus using its own code-execution tool on the same file, on 12 datasets,
+  judged in both orders, with a human check of the judge
+
+**Results** (Strata vs Claude Opus 5.5 with code execution, the same files):
+
+| Measure | Strata | Claude |
+|---|---|---|
+| Must-find facts stated, 12 datasets (blind fact check) | **83.6%** (56/67) | 52.2% (35/67) |
+| Same facts across 3 runs of a file (overlap, 1.0 = identical) | **0.947** | 0.640 |
+| Number accuracy (DeepEval Faithfulness, 11 files) | **0.989** | 0.974 |
+| Documented target found without being told | **9/9** | 8/9 |
+| Planted problems stated, 10 fault copies | 8/10 | **10/10** |
+| Preferred in a blind side-by-side judgement, 12 pairs | 0 | **8** (4 ties) |
+| Median time per report | 109 s | **52 s** |
+
+On all 24 analysed datasets Strata found the documented target 21/21 times, at a median $0.21 a report. The
+full results, what Strata missed and why, and how each number was measured are in
+**[eval/RESULTS.md](eval/RESULTS.md)**. The datasets, planted faults, rules and metrics are listed in
+**[eval/README.md](eval/README.md)**, and every file can be rebuilt exactly with the commands there.
+
 ## Stack
 
 | Area | Technology |
@@ -95,8 +129,8 @@ flowchart LR
 | Validation | Pydantic v2 |
 | Charts | Plotly (the PDF embeds the same charts as vector graphics) |
 | PDF and notebook | fpdf2 with pypdf, nbformat |
-| Accounts and storage | Supabase: Auth, Postgres with row level security, private storage (in progress) |
-| Frontend | React (planned) |
+| Accounts and storage | Supabase: Auth, Postgres with row level security, private storage |
+| Frontend | React, TypeScript, Vite, Tailwind |
 | CI | GitHub Actions on Windows and Linux: every test and smoke script on each push |
 
 ## API
@@ -213,6 +247,7 @@ strata/
 │   ├── generate_example_data.py     builds the four made-up datasets behind the sample reports
 │   ├── make_frontend_fixtures.py    saves finished reports as test data for the website
 │   └── smoke/                       one smoke script per module, printing expected vs actual
+├── eval/                            the evaluation: dataset list, answer keys, fault copies, runs (see eval/README.md)
 ├── tests/                           unit and regression tests, and the sample datasets
 ├── legal/                           privacy policy and terms of service
 └── .github/
