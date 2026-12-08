@@ -26,8 +26,11 @@ def test_a_fact_the_judge_skipped_counts_as_not_stated():
     assert [r["counts"] for r in rows] == [False, False] and rows[1]["answered"] is False
 
 
-def test_fault_copies_are_checked_for_their_planted_problem_only():
-    facts = FC.facts_for("fault-08-bike-dates")
+def test_fault_copies_are_checked_for_their_planted_problem_only(tmp_path):
+    # The real answer keys stay local, so this test writes its own fault key
+    planted = {"kind": "date_order", "statement": "dteday is written day first (dd/mm/yyyy)"}
+    (tmp_path / "fault-08-bike-dates.json").write_text(json.dumps({"planted": planted}), encoding="utf-8")
+    facts = FC.facts_for("fault-08-bike-dates", fault_keys_dir=tmp_path)
     assert facts == [{"id": "planted", "kind": "date_order", "statement": "dteday is written day first (dd/mm/yyyy)"}]
 
 
