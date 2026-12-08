@@ -71,3 +71,38 @@ def test_without_live_and_confirm_nothing_is_sent(tmp_path, monkeypatch, capsys)
     args = ["--strata-run", str(tmp_path), "--baseline-run", str(tmp_path)]
     assert FC.main(args) == 1 and FC.main(args + ["--live"]) == 1
     assert "Add --confirm" in capsys.readouterr().out
+
+
+def test_agreement_reads_the_filled_sheet_and_says_whose_reports_the_judge_got_wrong(tmp_path):
+    files = [{"name": "adult", "labels": {"A": "claude", "B": "strata"}}]
+    (tmp_path / "fact_check.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+    (tmp_path / "fact_check_spot.md").write_text(
+        "| # | Report | Fact | Judge | Judge's quote | Your answer |\n|---|---|---|---|---|---|\n"
+        "| 1 | fact_check/adult-B.md | ? marks missing | yes | quote |yes; it says so|\n"
+        "| 2 | fact_check/adult-A.md | occupation is 5.66% missing | no |  |yes|\n"
+        "| 3 | fact_check/adult-A.md | age is skewed | no |  |no|\n"
+        "| 4 | fact_check/adult-A.md | not filled in | no |  | |\n", encoding="utf-8")
+    result = FC.agreement(tmp_path)
+    assert (result["checked"], result["agree"], result["agreement_pct"]) == (3, 2, 66.7)
+    assert result["judge_missed_a_stated_fact"] == {"strata": 0, "claude": 1}
+    assert result["cohens_kappa"] == 0.4
+
+
+def test_precision_counts_the_planted_problem_claimed_on_an_untouched_original_as_a_false_alarm():
+    yes, no = {"counts": True}, {"counts": False}
+    faults = [{"strata": [yes], "claude": [yes]}, {"strata": [yes], "claude": [no]}]
+    checks = [{"verdicts": {"strata": no, "claude": yes}}, {"verdicts": {"strata": no}}]
+    s = FC.false_alarm_summary(checks, faults)
+    assert s["strata"] == {"planted_caught": 2, "originals_checked": 2, "false_alarms": 0,
+                           "precision_pct": 100.0, "recall_pct": 100.0, "f1_pct": 100.0}
+    assert s["claude"]["originals_checked"] == 1 and s["claude"]["precision_pct"] == 50.0
+
+
+def test_every_fault_has_a_claim_to_check_on_its_original():
+    assert set(FC.FALSE_ALARM_CLAIMS) == {f.name for f in FC.F.FAULTS}
+
+
+def test_fact_overlap_is_1_when_every_run_states_the_same_facts():
+    assert FC.overlap([{"a", "b"}, {"a", "b"}, {"a", "b"}]) == 1.0
+    assert FC.overlap([{"a", "b"}, {"a"}, {"a", "b"}]) == round((0.5 + 1.0 + 0.5) / 3, 3)
+    assert FC.overlap([{"a"}]) is None  # one run: nothing to compare

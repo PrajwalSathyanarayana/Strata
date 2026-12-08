@@ -202,22 +202,278 @@ def spot_check(strata_run: Path) -> Path:
     return out
 
 
+# --- False alarms: the planted problem claimed on the untouched original file ---
+
+# Each fault's problem, worded so it can be claimed about the original too (where it is not true). A claim found
+# in a report on the original is a false alarm. Wording follows the planted statement; where the planted column
+# does not exist in the original, the claim is about any column, so the check is not trivially "no".
+FALSE_ALARM_CLAIMS = {
+    "fault-01-wine-missing": "alcohol has missing values",
+    "fault-02-heart-placeholders": "chol uses placeholder text (such as 'N/A' or '-') for missing values",
+    "fault-03-realestate-outliers": "some house prices are extreme values that look like data-entry or typing errors",
+    "fault-04-automobile-units": "curb-weight mixes units (pounds and kilograms)",
+    "fault-05-shoppers-leak": "a column is a copy of the target Revenue",
+    "fault-06-churn-copy": "two columns hold the same information in different units",
+    "fault-07-cancer-rare": "malignant cases are a rare outcome (a small minority of rows)",
+    "fault-08-bike-dates": "dteday is written day first (dd/mm/yyyy)",
+    "fault-09-student-duplicates": "some rows appear more than once (duplicate rows)",
+    "fault-10-penguins-constant": "a column has the same value on every row",
+}
+
+
+def original_reports(strata_run: Path, baseline_run: Path) -> list[dict]:
+    """For every fault, the source file's reports: Strata's always, Claude's when it analysed that file."""
+    run = {u["name"]: u for u in json.loads((strata_run / "run.json").read_text(encoding="utf-8"))["uploads"]}
+    baseline = {r["slug"]: r for r in json.loads((baseline_run / "baseline.json").read_text(encoding="utf-8"))["results"]}
+    items = []
+    for fault in F.FAULTS:
+        item = {"fault": fault.name, "source": fault.source, "claim": FALSE_ALARM_CLAIMS[fault.name], "reports": {}}
+        folder = strata_run / "reports" / str(run.get(fault.source, {}).get("report_id"))
+        if run.get(fault.source, {}).get("status") == "done" and (folder / "report.json").exists():
+            item["file"] = run[fault.source]["file"]
+            item["reports"]["strata"] = J.strata_text(json.loads((folder / "report.json").read_text(encoding="utf-8")))
+        if baseline.get(fault.source, {}).get("status") == "done":
+            item["reports"]["claude"] = (baseline_run / f"{fault.source}.md").read_text(encoding="utf-8")
+        items.append(item)
+    return items
+
+
+def false_alarm_summary(checks: list[dict], fault_rows: list[dict]) -> dict:
+    """Precision = planted problems reported / (those + the same claims made on originals where untrue)."""
+    out = {}
+    for side in ("strata", "claude"):
+        caught = sum(r[side][0]["counts"] for r in fault_rows)
+        checked = [c for c in checks if side in c["verdicts"]]
+        alarms = sum(c["verdicts"][side]["counts"] for c in checked)
+        out[side] = {"planted_caught": caught, "originals_checked": len(checked), "false_alarms": alarms,
+                     "precision_pct": round(100 * caught / (caught + alarms), 1) if caught + alarms else None,
+                     "recall_pct": round(100 * caught / len(fault_rows), 1) if fault_rows else None}
+        p, r = out[side]["precision_pct"], out[side]["recall_pct"]
+        out[side]["f1_pct"] = round(2 * p * r / (p + r), 1) if p and r else None
+    return out
+
+
+# --- Consistency: the same file, 3 runs, on both sides ---
+
+
+def consistency_reports(strata_run: Path, baseline_run: Path, repeats_run: Path) -> list[dict]:
+    """For each repeated dataset: Strata's 3 reports (with its chosen target and problem type) and Claude's 3."""
+    from eval import score as S
+
+    run = {u["name"]: u for u in json.loads((strata_run / "run.json").read_text(encoding="utf-8"))["uploads"]}
+    S.adopt_late_reports({"uploads": list(run.values())}, strata_run)
+    claude_runs = {}
+    for folder in (baseline_run, repeats_run):
+        for r in json.loads((folder / "baseline.json").read_text(encoding="utf-8"))["results"]:
+            if r["status"] == "done":
+                claude_runs[r["slug"]] = (folder / f"{r['slug']}.md").read_text(encoding="utf-8")
+    items = []
+    for slug in sorted({u["name"].split("#")[0] for u in run.values() if u["group"] == "repeat"}):
+        names = [slug, f"{slug}#2", f"{slug}#3"]
+        strata = []
+        for name in names:
+            upload = run.get(name, {})
+            folder = strata_run / "reports" / str(upload.get("report_id"))
+            if upload.get("status") == "done" and (folder / "report.json").exists():
+                report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+                plan = report.get("plan") or {}
+                strata.append({"name": name, "text": J.strata_text(report),
+                               "target": S.normalise(plan.get("target_column") or ""),
+                               "problem": plan.get("problem_type")})
+        claude = []
+        for name in names:
+            if name in claude_runs:
+                text = claude_runs[name]
+                section = S.target_section(text)
+                said = sorted(p for p, words in S.PROBLEM_WORDS.items() if re.search(words, section, flags=re.IGNORECASE))
+                bold = re.search(r"\*\*([^*]+)\*\*", section)  # Claude names its target in bold first
+                claude.append({"name": name, "text": text, "target_section": section.strip()[:300],
+                               "target": S.normalise(bold.group(1).strip("` ")) if bold else None,
+                               "problem": "/".join(said) or None})
+        items.append({"slug": slug, "file": run[slug]["file"], "strata": strata, "claude": claude})
+    return items
+
+
+def overlap(sets: list[set]) -> float | None:
+    """Average share of facts two runs have in common (1.0 = every run states exactly the same facts)."""
+    pairs = [(a, b) for i, a in enumerate(sets) for b in sets[i + 1:]]
+    if not pairs:
+        return None
+    return round(sum(len(a & b) / len(a | b) if a | b else 1.0 for a, b in pairs) / len(pairs), 3)
+
+
+def run_consistency(args) -> int:
+    """Blind judge reads every run's report for the dataset's must-find facts; the same rule for both sides."""
+    items = consistency_reports(args.strata_run, args.baseline_run, args.repeats_run)
+    calls = sum(len(i["strata"]) + len(i["claude"]) for i in items)
+    print(f"{len(items)} repeated datasets; {calls} reports to read")
+    for i in items:
+        print(f"  {i['slug']:<14} Strata {len(i['strata'])} runs, Claude {len(i['claude'])} runs")
+    if args.show or not args.live:
+        return 0 if args.show else 1
+    if not args.confirm:
+        print("The consistency check makes real Claude Haiku calls. Add --confirm to run it.")
+        return 1
+
+    import anthropic
+
+    import backend.config  # noqa: F401  loads the API key from .env, as Strata does
+
+    client = anthropic.Anthropic(max_retries=3, timeout=300.0)
+    results, cost = [], 0.0
+    for item in items:
+        facts = facts_for(item["slug"])
+        entry = {"slug": item["slug"], "facts": len(facts)}
+        for side in ("strata", "claude"):
+            runs = []
+            for report in item[side]:
+                try:
+                    answer, usage = ask(client, item["file"], facts, report["text"])
+                    cost += usage["cost_usd"]
+                    stated = sorted(r["id"] for r in checked(answer, facts, report["text"]) if r["counts"])
+                except (anthropic.APIError, ValidationError) as error:
+                    stated = None
+                    report["error"] = f"{type(error).__name__}: {str(error)[:200]}"
+                runs.append({k: v for k, v in report.items() if k != "text"} | {"facts_stated": stated})
+            sets = [set(r["facts_stated"]) for r in runs if r["facts_stated"] is not None]
+            entry[side] = {
+                "runs": runs,
+                "targets": [r.get("target") for r in runs],
+                "same_target": len({r.get("target") for r in runs}) == 1,
+                "same_problem_type": len({r["problem"] for r in runs}) == 1,
+                "facts_stated_per_run": [len(s) for s in sets],
+                "fact_overlap": overlap(sets),
+            }
+        results.append(entry)
+        print(f"{item['slug']:<14} Strata overlap {entry['strata']['fact_overlap']}  "
+              f"Claude overlap {entry['claude']['fact_overlap']}")
+    out = {"results": results, "judge_cost_usd": round(cost, 4)}
+    (args.strata_run / "consistency.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n",
+                                                      encoding="utf-8")
+    print(f"Saved {args.strata_run / 'consistency.json'}; judge cost ${cost:.4f}")
+    return 0
+
+
+def agreement(strata_run: Path) -> dict:
+    """Compare the person's answers in the filled spot-check sheet with the judge's: agreement, Cohen's kappa,
+    and on whose reports the judge was wrong (errors all on one side would favour the other side)."""
+    results = json.loads((strata_run / "fact_check.json").read_text(encoding="utf-8"))
+    sides = {(f["name"], label): side for f in results["files"] for label, side in f["labels"].items()}
+    pairs = []
+    for line in (strata_run / "fact_check_spot.md").read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 6 or not cells[0].isdigit():
+            continue
+        answer = cells[5].split(";")[0].strip().lower()
+        if answer not in ("yes", "no"):
+            continue
+        name, label = re.match(r"fact_check/(.+)-([AB])\.md", cells[1]).groups()
+        pairs.append({"line": int(cells[0]), "side": sides[(name, label)], "judge": cells[3] == "yes",
+                      "person": answer == "yes", "fact": cells[2]})
+    n = len(pairs)
+    agree = sum(p["judge"] == p["person"] for p in pairs)
+    judge_yes = sum(p["judge"] for p in pairs) / n if n else 0
+    person_yes = sum(p["person"] for p in pairs) / n if n else 0
+    expected = judge_yes * person_yes + (1 - judge_yes) * (1 - person_yes)
+    observed = agree / n if n else 0
+    kappa = round((observed - expected) / (1 - expected), 2) if n and expected < 1 else None
+    errors = [p for p in pairs if p["judge"] != p["person"]]
+    return {"checked": n, "agree": agree, "agreement_pct": round(100 * observed, 1) if n else None,
+            "cohens_kappa": kappa,
+            "judge_missed_a_stated_fact": {s: sum(not p["judge"] and p["person"] and p["side"] == s for p in errors)
+                                           for s in ("strata", "claude")},
+            "judge_credited_an_unstated_fact": {s: sum(p["judge"] and not p["person"] and p["side"] == s
+                                                       for p in errors) for s in ("strata", "claude")},
+            "disagreements": errors}
+
+
+def run_false_alarms(args) -> int:
+    """Ask the same blind judge whether each original's report claims its fault's problem."""
+    done = args.strata_run / "fact_check.json"
+    if not done.exists() or "summary" not in json.loads(done.read_text(encoding="utf-8")):
+        print("Run the fact check first (it gives the planted problems each side caught)")
+        return 1
+    fault_rows = [f for f in json.loads(done.read_text(encoding="utf-8"))["files"] if f["group"] == "fault"]
+    items = original_reports(args.strata_run, args.baseline_run)
+    calls = sum(len(i["reports"]) for i in items)
+    print(f"{len(items)} originals; {calls} reports to check for the planted problem's claim")
+    if args.show or not args.live:
+        for i in items:
+            print(f"  {i['source']:<22} {', '.join(i['reports']):<14} {i['claim']}")
+        return 0 if args.show else 1
+    if not args.confirm:
+        print("The false-alarm check makes real Claude Haiku calls. Add --confirm to run it.")
+        return 1
+
+    import anthropic
+
+    import backend.config  # noqa: F401  loads the API key from .env, as Strata does
+
+    client = anthropic.Anthropic(max_retries=3, timeout=300.0)
+    checks, cost = [], 0.0
+    for item in items:
+        fact = [{"id": "claim", "kind": "false_alarm", "statement": item["claim"]}]
+        entry = {"fault": item["fault"], "source": item["source"], "claim": item["claim"], "verdicts": {}}
+        for side, report in item["reports"].items():
+            try:
+                answer, usage = ask(client, item.get("file", item["source"]), fact, report)
+                entry["verdicts"][side] = checked(answer, fact, report)[0]
+                cost += usage["cost_usd"]
+            except (anthropic.APIError, ValidationError) as error:
+                entry[f"{side}_error"] = f"{type(error).__name__}: {str(error)[:200]}"
+        checks.append(entry)
+        said = ", ".join(f"{s} {'CLAIMED' if v['counts'] else 'no'}" for s, v in entry["verdicts"].items())
+        print(f"{item['source']:<22} {said}")
+    result = {"checks": checks, "summary": false_alarm_summary(checks, fault_rows), "judge_cost_usd": round(cost, 4)}
+    (args.strata_run / "false_alarms.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                                                       encoding="utf-8")
+    print(json.dumps(result["summary"], indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check, blind, whether each report states each fact.")
     parser.add_argument("--strata-run", type=Path, required=True)
     parser.add_argument("--baseline-run", type=Path)
     parser.add_argument("--show", action="store_true", help="print the prompt and the counts; free")
     parser.add_argument("--spot-check", action="store_true", help="write 20 answers for a person to check; free")
+    parser.add_argument("--false-alarms", action="store_true",
+                        help="check the planted problems against the untouched originals (with --live --confirm)")
+    parser.add_argument("--consistency", action="store_true",
+                        help="the same facts across 3 runs, both sides (needs --repeats-run; with --live --confirm)")
+    parser.add_argument("--repeats-run", type=Path, help="the baseline's --repeats folder")
+    parser.add_argument("--agreement", action="store_true",
+                        help="compare the filled spot-check sheet with the judge; free")
     parser.add_argument("--live", action="store_true", help="real judge calls (needs --confirm): costs money")
     parser.add_argument("--confirm", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.agreement:
+        result = agreement(args.strata_run)
+        (args.strata_run / "fact_check_agreement.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps({k: v for k, v in result.items() if k != "disagreements"}, indent=2))
+        for p in result["disagreements"]:
+            print(f"line {p['line']:>2} ({p['side']}): judge {'yes' if p['judge'] else 'no'}, person "
+                  f"{'yes' if p['person'] else 'no'}  {p['fact']}")
+        return 0
     if args.spot_check:
+        done = args.strata_run / "fact_check.json"
+        if not done.exists() or "summary" not in json.loads(done.read_text(encoding="utf-8")):
+            print("The fact check has not finished for this run yet: run it with --live --confirm, then try again")
+            return 1
         print(f"Wrote {spot_check(args.strata_run)}")
         return 0
     if not args.baseline_run:
         print("--baseline-run is needed")
         return 1
+    if args.false_alarms:
+        return run_false_alarms(args)
+    if args.consistency:
+        if not args.repeats_run:
+            print("--repeats-run is needed: the folder from python -m eval.baseline --live --confirm --repeats")
+            return 1
+        return run_consistency(args)
     items = load_reports(args.strata_run, args.baseline_run)
     facts = sum(len(facts_for(i["name"])) for i in items)
     print(f"{len(items)} files both sides finished; {facts} facts, each checked in both reports ({2 * len(items)} calls)")

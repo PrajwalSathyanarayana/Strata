@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -118,22 +119,53 @@ def judge_model():
                           cost_per_output_token=per_out / 1e6)
 
 
-def score_report(model, file_name: str, report: dict, analysis: dict) -> dict:
-    from deepeval.metrics import FaithfulnessMetric, GEval
-    from deepeval.test_case import LLMTestCase, SingleTurnParams
+def claude_findings(markdown: str) -> str:
+    """Claude's findings section, the part that matches Strata's findings (not its hypotheses or models)."""
+    match = re.search(r"## What is worth knowing\s*(.*?)(\n## |\Z)", markdown, flags=re.DOTALL)
+    return match.group(1).strip() if match else markdown
+
+
+def number_accuracy(model, file_name: str, findings: str, analysis: dict):
+    """DeepEval FaithfulnessMetric: do the findings' claims agree with the numbers Python computed from the file?
+    Both sides are checked against the same facts: the analysis tools' summaries of that file."""
+    from deepeval.metrics import FaithfulnessMetric
+    from deepeval.test_case import LLMTestCase
 
     faithfulness = FaithfulnessMetric(model=model, async_mode=False, include_reason=True)
-    faithfulness.measure(LLMTestCase(input=task_input(file_name), actual_output=findings_text(report),
+    faithfulness.measure(LLMTestCase(input=task_input(file_name), actual_output=findings,
                                      retrieval_context=tool_facts(analysis)))
-    quality = GEval(name="Insight quality", criteria=QUALITY_CRITERIA, evaluation_steps=QUALITY_STEPS,
-                    evaluation_params=[SingleTurnParams.INPUT, SingleTurnParams.ACTUAL_OUTPUT],
-                    model=model, async_mode=False)
-    quality.measure(LLMTestCase(input=task_input(file_name), actual_output=strata_text(report)))
-    return {
-        "number_accuracy": round(faithfulness.score, 3), "number_accuracy_reason": faithfulness.reason,
-        "insight_quality": round(quality.score, 3), "insight_quality_reason": quality.reason,
-        "judge_cost_usd": round((faithfulness.evaluation_cost or 0) + (quality.evaluation_cost or 0), 4),
-    }
+    return faithfulness
+
+
+def score_report(model, file_name: str, report: dict, analysis: dict) -> dict:
+    """Number accuracy and insight quality, each kept on its own: one failing never loses the other.
+    A failed quality score is tried once more (the judge sometimes leaves out the score field)."""
+    from deepeval.metrics import GEval
+    from deepeval.test_case import LLMTestCase, SingleTurnParams
+
+    scores, cost = {}, 0.0
+    try:
+        faithfulness = number_accuracy(model, file_name, findings_text(report), analysis)
+        scores |= {"number_accuracy": round(faithfulness.score, 3), "number_accuracy_reason": faithfulness.reason}
+        cost += faithfulness.evaluation_cost or 0
+    except Exception as error:  # recorded, never stops the rest
+        scores["number_accuracy_error"] = f"{type(error).__name__}: {str(error)[:200]}"
+    for attempt in range(2):
+        quality = GEval(name="Insight quality", criteria=QUALITY_CRITERIA, evaluation_steps=QUALITY_STEPS,
+                        evaluation_params=[SingleTurnParams.INPUT, SingleTurnParams.ACTUAL_OUTPUT],
+                        model=model, async_mode=False)
+        try:
+            quality.measure(LLMTestCase(input=task_input(file_name), actual_output=strata_text(report)))
+            scores |= {"insight_quality": round(quality.score, 3), "insight_quality_reason": quality.reason,
+                       "insight_quality_attempts": attempt + 1}
+            scores.pop("insight_quality_error", None)
+            break
+        except Exception as error:
+            scores["insight_quality_error"] = f"{type(error).__name__}: {str(error)[:200]}"
+        finally:
+            cost += quality.evaluation_cost or 0
+    scores["judge_cost_usd"] = round(cost, 4)
+    return scores
 
 
 def compare(model, file_name: str, strata: str, claude: str) -> dict:
@@ -189,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--show", action="store_true", help="print the rubrics and what would be judged; free")
     parser.add_argument("--live", action="store_true", help="real judge calls (needs --confirm): costs money")
     parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="score again only the Strata reports whose scores failed; keeps everything else")
     args = parser.parse_args(argv)
 
     reports, pairs = load_pairs(args.strata_run, args.baseline_run)
@@ -201,8 +235,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     model = judge_model()
-    results = {"judge": JUDGE_MODEL, "reports": [], "pairs": []}
     out = args.strata_run / "judge.json"
+    if args.retry_failed:
+        return retry_failed(model, reports, out)
+    results = {"judge": JUDGE_MODEL, "reports": [], "pairs": []}
     for item in reports:
         try:
             scores = score_report(model, item["file"], item["report"], item["analysis"])
@@ -214,11 +250,15 @@ def main(argv: list[str] | None = None) -> int:
     for pair in pairs:
         try:
             outcome = compare(model, pair["file"], strata_text(pair["report"]), pair["claude"])
+            accuracy = number_accuracy(model, pair["file"], claude_findings(pair["claude"]), pair["analysis"])
+            outcome |= {"claude_number_accuracy": round(accuracy.score, 3),
+                        "claude_number_accuracy_reason": accuracy.reason}
+            outcome["judge_cost_usd"] = round(outcome["judge_cost_usd"] + (accuracy.evaluation_cost or 0), 4)
         except Exception as error:
             outcome = {"result": "error", "error": f"{type(error).__name__}: {str(error)[:200]}"}
         results["pairs"].append({"slug": pair["slug"], **outcome})
         out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"{pair['slug']:<24} {outcome['result']}")
+        print(f"{pair['slug']:<24} {outcome['result']}  Claude accuracy {outcome.get('claude_number_accuracy')}")
 
     results["summary"] = summarise(results)
     out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -226,14 +266,49 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def missing_scores(entry: dict) -> bool:
+    return "number_accuracy" not in entry or "insight_quality" not in entry
+
+
+def retry_failed(model, reports: list[dict], out: Path) -> int:
+    """Score again the reports with a missing score; the blind comparison and every other score are kept."""
+    results = json.loads(out.read_text(encoding="utf-8"))
+    by_slug = {item["slug"]: item for item in reports}
+    redo = [i for i, entry in enumerate(results["reports"]) if missing_scores(entry)]
+    print(f"{len(redo)} reports to score again")
+    for i in redo:
+        entry = results["reports"][i]
+        item = by_slug[entry["slug"]]
+        scores = score_report(model, item["file"], item["report"], item["analysis"])
+        scores["judge_cost_usd"] = round(scores["judge_cost_usd"] + entry.get("judge_cost_usd", 0), 4)
+        results["reports"][i] = {"slug": entry["slug"], "rescored": True, **scores}
+        out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"{entry['slug']:<24} accuracy {scores.get('number_accuracy')}  quality {scores.get('insight_quality')}")
+    results["summary"] = summarise(results)
+    out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps(results["summary"], indent=2))
+    return 0
+
+
 def summarise(results: dict) -> dict:
-    scored = [r for r in results["reports"] if "number_accuracy" in r]
+    accurate = [r for r in results["reports"] if "number_accuracy" in r]
+    rated = [r for r in results["reports"] if "insight_quality" in r]
+    strata_accuracy = {r["slug"]: r["number_accuracy"] for r in accurate}
+    claude_accuracy = {p["slug"]: p["claude_number_accuracy"] for p in results["pairs"] if "claude_number_accuracy" in p}
+    both = sorted(set(strata_accuracy) & set(claude_accuracy))  # only files both sides have a score for
     judged = [p for p in results["pairs"] if p["result"] in ("strata", "claude", "tie")]
     mean = lambda values: round(sum(values) / len(values), 3) if values else None  # noqa: E731
     return {
-        "number_accuracy_mean": mean([r["number_accuracy"] for r in scored]),
-        "insight_quality_mean": mean([r["insight_quality"] for r in scored]),
-        "reports_scored": len(scored),
+        "number_accuracy_mean": mean([r["number_accuracy"] for r in accurate]),
+        "number_accuracy_reports": len(accurate),
+        "insight_quality_mean": mean([r["insight_quality"] for r in rated]),
+        "insight_quality_reports": len(rated),
+        "reports_with_a_missing_score": sum(missing_scores(r) for r in results["reports"]),
+        "number_accuracy_compared": {
+            "files": len(both),
+            "strata_mean": mean([strata_accuracy[s] for s in both]),
+            "claude_mean": mean([claude_accuracy[s] for s in both]),
+        },
         "strata_wins": sum(p["result"] == "strata" for p in judged),
         "claude_wins": sum(p["result"] == "claude" for p in judged),
         "ties": sum(p["result"] == "tie" for p in judged),

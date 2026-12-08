@@ -97,3 +97,8 @@ def test_without_live_and_confirm_nothing_is_sent(capsys):
     assert B.main([]) == 1
     assert B.main(["--live"]) == 1
     assert "Add --confirm" in capsys.readouterr().out
+
+
+def test_the_consistency_runs_match_strata_s_repeats():
+    names = [u.name for u in B.repeat_uploads()]
+    assert len(names) == 10 and "titanic#2" in names and "air-quality#3" in names

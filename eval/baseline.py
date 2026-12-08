@@ -4,6 +4,7 @@ Run from the project root (after `python -m eval.download`):
     python -m eval.baseline --show-prompt              free: print exactly what Claude will be sent
     python -m eval.baseline --live --confirm           real calls on 22 files (12 datasets + 10 fault copies): COSTS MONEY
     python -m eval.baseline --live --confirm --only titanic
+    python -m eval.baseline --live --confirm --repeats   2 more runs of Strata's 5 repeated datasets: consistency
 
 "Claude as a data analyst with Python": the file is placed in Claude's sandbox, where it can run pandas and
 scikit-learn, and Claude is asked for the same parts Strata's report has (what is worth knowing, the target and
@@ -68,6 +69,11 @@ USER_PROMPT = "Here is my data file, {name}. Please analyse it and write the rep
 
 def comparison_datasets() -> list[dict]:
     return [d for d in dl.load_manifest() if d["comparison"]]
+
+
+def repeat_uploads() -> list:
+    """The same extra runs Strata had: 2 more of each repeated dataset (titanic#2, titanic#3, ...)."""
+    return [u for u in R.uploads() if u.group == "repeat"]
 
 
 def baseline_uploads(only: set[str] | None = None) -> list:
@@ -148,9 +154,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--live", action="store_true", help="real Claude calls (needs --confirm): costs money")
     parser.add_argument("--confirm", action="store_true", help="confirms a --live run may spend money")
     parser.add_argument("--only", nargs="+", help="only these names (comparison slugs or fault names)")
+    parser.add_argument("--repeats", action="store_true", help="the consistency runs instead (10 files)")
     args = parser.parse_args(argv)
 
-    datasets = baseline_uploads(set(args.only) if args.only else None)
+    datasets = repeat_uploads() if args.repeats else baseline_uploads(set(args.only) if args.only else None)
     if not datasets:
         print("Nothing to run: --only names no comparison dataset or fault copy")
         return 1
@@ -174,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     import backend.config  # noqa: F401  loads the API key from .env, as Strata does
 
     client = anthropic.Anthropic()
-    run_dir = RUNS_DIR / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-baseline"
+    run_dir = RUNS_DIR / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-baseline{'-repeats' if args.repeats else ''}"
     run_dir.mkdir(parents=True)
     run = {"started": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": MODEL, "effort": EFFORT,
            "tool": CODE_TOOL["type"], "system_prompt": SYSTEM_PROMPT, "results": []}

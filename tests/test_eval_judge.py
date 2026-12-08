@@ -41,12 +41,17 @@ def test_the_judge_is_given_only_the_tools_facts():
 
 
 def test_the_summary_counts_wins_ties_and_cost():
-    results = {"reports": [{"number_accuracy": 0.9, "insight_quality": 0.8, "judge_cost_usd": 0.01},
-                           {"error": "timeout"}],
-               "pairs": [{"result": "strata", "judge_cost_usd": 0.02}, {"result": "tie", "judge_cost_usd": 0.02},
-                         {"result": "error"}]}
+    results = {"reports": [{"slug": "a", "number_accuracy": 0.9, "insight_quality": 0.8, "judge_cost_usd": 0.01},
+                           {"slug": "b", "number_accuracy": 1.0, "insight_quality_error": "no score",
+                            "judge_cost_usd": 0.01}],
+               "pairs": [{"slug": "a", "result": "strata", "claude_number_accuracy": 0.7, "judge_cost_usd": 0.02},
+                         {"slug": "c", "result": "tie", "claude_number_accuracy": 0.5, "judge_cost_usd": 0.01},
+                         {"slug": "d", "result": "error"}]}
     s = J.summarise(results)
-    assert s["reports_scored"] == 1 and s["number_accuracy_mean"] == 0.9
+    assert s["number_accuracy_reports"] == 2 and s["insight_quality_reports"] == 1
+    assert s["reports_with_a_missing_score"] == 1
+    # only file "a" has a score on both sides, so only "a" is compared
+    assert s["number_accuracy_compared"] == {"files": 1, "strata_mean": 0.9, "claude_mean": 0.7}
     assert (s["strata_wins"], s["claude_wins"], s["ties"], s["pairs_judged"]) == (1, 0, 1, 2)
     assert s["judge_cost_usd"] == 0.05
 
@@ -56,3 +61,8 @@ def test_without_live_and_confirm_nothing_is_sent(tmp_path, monkeypatch, capsys)
     assert J.main(["--strata-run", str(tmp_path)]) == 1
     assert J.main(["--strata-run", str(tmp_path), "--live"]) == 1
     assert "Add --confirm" in capsys.readouterr().out
+
+
+def test_claude_is_judged_on_its_findings_section_like_strata():
+    md = "## Target and problem type\nSurvived.\n\n## What is worth knowing\n**Cabin** 77% missing.\n\n## Models to try\n1. X"
+    assert J.claude_findings(md) == "**Cabin** 77% missing."
