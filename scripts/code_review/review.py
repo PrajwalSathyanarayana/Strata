@@ -66,10 +66,13 @@ def run_review(base: str, root: str, client: Optional[GeminiClient], rules: Opti
 
     reviewed, failures = 0, []
     deadline = clock() + REVIEW_TIME_BUDGET_SECONDS
+    not_shown = [(item.path, f"in the change, not shown ({item.reason})") for item in skipped]
     for number, batch in enumerate(batches, start=1):
         result.notes.extend(batch.notes)
-        outcome = review_batch(client, SYSTEM_PROMPT, render_batch(batch, rules), sleep=sleep, clock=clock,
-                               deadline=deadline)
+        in_other_batches = [(changed.path, "in the change, reviewed in another batch")
+                            for other in batches if other is not batch for changed in other.files]
+        prompt = render_batch(batch, rules, in_other_batches + not_shown)
+        outcome = review_batch(client, SYSTEM_PROMPT, prompt, sleep=sleep, clock=clock, deadline=deadline)
         label = f"Batch {number} of {len(batches)}" if len(batches) > 1 else "The review"
         failures += outcome.failures
         if outcome.model is None:
