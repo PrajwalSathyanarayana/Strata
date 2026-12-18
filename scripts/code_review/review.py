@@ -10,6 +10,8 @@ import argparse
 import logging
 import os
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -18,7 +20,7 @@ from .gemini import GeminiClient, review_batch
 from .github import GitHubPoster, summary_body
 from .models import PlacedFinding, ReviewResult, SkippedFile
 from .prompt import SYSTEM_PROMPT, render_batch, render_file
-from .settings import MAX_BATCH_CHARS, RULES_FILES
+from .settings import MAX_BATCH_CHARS, REVIEW_TIME_BUDGET_SECONDS, RULES_FILES
 
 logger = logging.getLogger("code_review")
 
@@ -48,7 +50,7 @@ def place(batch: Batch, outcome_findings, model: str) -> List[PlacedFinding]:
 
 
 def run_review(base: str, root: str, client: Optional[GeminiClient], rules: Optional[str],
-               rules_name: Optional[str], sleep=None) -> ReviewResult:
+               rules_name: Optional[str], sleep=time.sleep, clock=time.monotonic) -> ReviewResult:
     """Collect, batch, review each batch, and combine. Gemini problems become notes and statuses, never exceptions."""
     commit = run_git(["rev-parse", "HEAD"], root).strip()
     if client is None:
@@ -63,20 +65,21 @@ def run_review(base: str, root: str, client: Optional[GeminiClient], rules: Opti
                         else "No project rules file was available, so rule breaks were not checked.")
 
     reviewed, failures = 0, []
+    deadline = clock() + REVIEW_TIME_BUDGET_SECONDS
     for number, batch in enumerate(batches, start=1):
         result.notes.extend(batch.notes)
-        kwargs = {"sleep": sleep} if sleep else {}
-        outcome = review_batch(client, SYSTEM_PROMPT, render_batch(batch, rules), **kwargs)
+        outcome = review_batch(client, SYSTEM_PROMPT, render_batch(batch, rules), sleep=sleep, clock=clock,
+                               deadline=deadline)
         label = f"Batch {number} of {len(batches)}" if len(batches) > 1 else "The review"
         failures += outcome.failures
         if outcome.model is None:
-            result.notes.append(f"{label} failed: {'; '.join(outcome.failures)}.")
+            result.notes.append(f"{label} failed: {describe_failures(outcome.failures)}.")
             result.skipped += [SkippedFile(path=changed.path, reason="review unavailable")
                                for changed in batch.files]
             continue
         reviewed += 1
         if outcome.failures:
-            result.notes.append(f"{label} was reviewed by {outcome.model} after: {'; '.join(outcome.failures)}.")
+            result.notes.append(f"{label} was reviewed by {outcome.model} after: {describe_failures(outcome.failures)}.")
         if outcome.model not in result.models_used:
             result.models_used.append(outcome.model)
         result.findings += place(batch, outcome.findings, outcome.model)
@@ -91,12 +94,21 @@ def run_review(base: str, root: str, client: Optional[GeminiClient], rules: Opti
     return result
 
 
+def describe_failures(failures: List[str]) -> str:
+    """'gemini-4-hydrogen: Gemini server error (3 times); gemini-3.8-flash: timed out', in the order they happened."""
+    counts = Counter(failures)
+    return "; ".join(f"{failure} ({counts[failure]} times)" if counts[failure] > 1 else failure
+                     for failure in dict.fromkeys(failures))
+
+
 def _failure_reason(failures: List[str]) -> str:
-    """One short reason for the summary when no batch could be reviewed."""
-    if any("key rejected" in failure for failure in failures):
-        return "the API key was rejected"
-    if any("rate limit" in failure for failure in failures):
-        return "rate limit"
+    """One short reason for the summary when no batch could be reviewed, the most telling cause first."""
+    reasons = (("key rejected", "the API key was rejected"), ("server error", "Gemini's servers were busy (503)"),
+               ("rate limit", "the free-tier rate limit was reached"), ("timed out", "Gemini did not answer in time"),
+               ("out of time", "the review ran out of time"))
+    for marker, reason in reasons:
+        if any(marker in failure for failure in failures):
+            return reason
     return "Gemini did not answer"
 
 
