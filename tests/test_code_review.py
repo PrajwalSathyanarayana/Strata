@@ -18,7 +18,7 @@ from scripts.code_review.gemini import GeminiClient, GeminiError, json_object_te
 from scripts.code_review.github import GitHubPoster, summary_body
 from scripts.code_review.models import Finding, GeminiAnswer, PlacedFinding, ReviewResult
 from scripts.code_review.review import describe_failures, load_rules, place, post, run_review
-from scripts.code_review.prompt import render_batch, render_file
+from scripts.code_review.prompt import SYSTEM_PROMPT, render_batch, render_file
 from scripts.code_review.changes import Batch
 from scripts.code_review.settings import (FALLBACK_MODEL, PRIMARY_MODEL, RETRY_WAITS_SECONDS,
                                           REVIEW_TIME_BUDGET_SECONDS, SUMMARY_MARKER)
@@ -276,6 +276,20 @@ def test_prompt_numbers_lines_and_marks_material_as_data():
     assert "<full_file>" not in render_file(ChangedFile(path="a.py", status="M", patch="@@", content=None))
 
 
+def test_prompt_lists_files_from_other_batches_as_part_of_the_change():
+    changed = ChangedFile(path="a.py", status="M", patch="@@ -1 +1 @@\n-x\n+y\n", content="y\n")
+    text = render_batch(Batch(files=(changed,)), rules=None,
+                        others=[("b.py", "in the change, reviewed in another batch")])
+    overview = text[text.index("<change_overview>"):text.index("</change_overview>")]
+    assert "- a.py: shown below" in overview
+    assert "- b.py: in the change, reviewed in another batch" in overview
+
+
+def test_instructions_forbid_missing_file_and_unknown_package_claims():
+    assert "never report one of them as missing" in SYSTEM_PROMPT
+    assert "Never report a package, library version, model name or API as" in SYSTEM_PROMPT
+
+
 # --- A real git repository, end to end with stand-in Gemini --------------------------------------------------------
 
 def git(root: Path, *args: str) -> str:
@@ -322,7 +336,25 @@ def test_run_review_places_findings_on_and_off_diff_lines(repo):
     assert placed["Line past the end"].finding.line is None and placed["Line past the end"].on_diff_line is False
     assert placed["Unknown file"].known_file is False
     sent = json.loads(seen[0].content)["contents"][0]["parts"][0]["text"]
-    assert "Never divide without a check." in sent and "package-lock" not in sent
+    assert "Never divide without a check." in sent
+    # The lock file is named in the overview (so it is never "missing") but its content is never sent
+    assert "- package-lock.json: in the change, not shown (generated file or data)" in sent
+    assert '<file path="package-lock.json"' not in sent
+
+
+def test_run_review_tells_each_batch_about_the_others(repo, monkeypatch):
+    # A limit that fits each file alone but not both together: two batches
+    import scripts.code_review.review as review_module
+    files, _ = collect_changes("main", str(repo))
+    sizes = sorted(len(render_file(changed)) for changed in files)
+    monkeypatch.setattr(review_module, "MAX_BATCH_CHARS", sizes[-1])
+    client, seen = client_answering((200, gemini_reply([])), (200, gemini_reply([])))
+    result = run_review("main", str(repo), client, None, None, sleep=lambda _: None)
+    assert result.status == "reviewed" and len(seen) == 2
+    first, second = (json.loads(r.content)["contents"][0]["parts"][0]["text"] for r in seen)
+    assert "- old.py: in the change, reviewed in another batch" in first or \
+           "- app.py: in the change, reviewed in another batch" in first
+    assert "reviewed in another batch" in second
 
 
 def test_run_review_without_a_key_or_gemini_is_reported_not_raised(repo):
