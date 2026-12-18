@@ -19,7 +19,7 @@ jobs:
   review:
     name: gemini review
     runs-on: ubuntu-latest
-    timeout-minutes: 20  # the reviewer stops starting new tries after 12 minutes
+    timeout-minutes: 25  # the reviewer stops starting new tries after 16 minutes
     # Pull requests from forks get no secrets (so no key) and a read-only token: skip them, don't fail them
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     steps:

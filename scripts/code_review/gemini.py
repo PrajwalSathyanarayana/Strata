@@ -89,12 +89,12 @@ def _answer_text(data: dict) -> str:
 class BatchOutcome:
     model: Optional[str]  # the model whose answer was used; None when every try failed
     findings: List[Finding] = field(default_factory=list)
-    failures: List[str] = field(default_factory=list)  # "gemini-4-hydrogen: rate limit", in order
+    failures: List[str] = field(default_factory=list)  # "gemini-3.8-flash: rate limit", in order
 
 
 def review_batch(client: GeminiClient, system: str, user: str, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic, deadline: Optional[float] = None) -> BatchOutcome:
-    """Up to 3 tries on the primary model, then up to 3 on the fallback. Never raises for Gemini's sake.
+    """Up to 2 tries on the primary model, then up to 2 on the fallback. Never raises for Gemini's sake.
 
     Busy servers, timeouts and rate limits are retried after a pause. A missing model or a refused request moves on
     to the next model at once; a malformed answer does too (one retry, as with every other model output in this

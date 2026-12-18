@@ -95,7 +95,7 @@ def run_review(base: str, root: str, client: Optional[GeminiClient], rules: Opti
 
 
 def describe_failures(failures: List[str]) -> str:
-    """'gemini-4-hydrogen: Gemini server error (3 times); gemini-3.8-flash: timed out', in the order they happened."""
+    """'gemini-3.8-flash: Gemini server error (2 times); gemini-3.6-flash: timed out', in the order they happened."""
     counts = Counter(failures)
     return "; ".join(f"{failure} ({counts[failure]} times)" if counts[failure] > 1 else failure
                      for failure in dict.fromkeys(failures))
