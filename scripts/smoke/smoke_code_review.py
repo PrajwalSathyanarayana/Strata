@@ -1,7 +1,7 @@
 """Smoke test for the Gemini code reviewer (a throwaway git repository, stand-in Gemini and GitHub; offline, free).
 
 The example: a branch adds `average(rows)`, which divides by len(rows), deletes old.py and updates
-package-lock.json. Gemini is rate-limited on the first model, then the fallback answers with two findings: one on
+package-lock.json. The first model is not available, so the fallback answers with two findings: one on
 the new division line (shown on that line) and one with no line (shown in the summary only). A second push must
 update the summary in place and not repeat the line comment.
 
@@ -49,7 +49,7 @@ def main() -> None:
     root = Path(tempfile.mkdtemp())
     make_repo(root)
 
-    answers = [(429, {}), (200, gemini_reply([
+    answers = [(404, {}), (200, gemini_reply([
         finding(file="app.py", line=6, title="average() divides by zero on an empty list"),
         finding(file="app.py", line=None, severity="low", title="No test covers average()")]))]
     sent = []
@@ -65,7 +65,7 @@ def main() -> None:
 
     runner.section("Review of the branch")
     runner.check("status", "reviewed", result.status)
-    runner.check("model that answered (after the first was rate-limited)", [FALLBACK_MODEL], result.models_used)
+    runner.check("model that answered (the first was not available)", [FALLBACK_MODEL], result.models_used)
     runner.check("Gemini requests sent", 2, len(sent))
     runner.check("generated file not sent", ["package-lock.json"], [item.path for item in result.skipped])
     prompt = json.loads(sent[-1].content)["contents"][0]["parts"][0]["text"]

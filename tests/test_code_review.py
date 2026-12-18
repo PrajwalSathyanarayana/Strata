@@ -13,15 +13,15 @@ import httpx2 as httpx
 import pytest
 from hypothesis import given, settings as hsettings, strategies as st
 
-from scripts.code_review import gemini as gemini_module
 from scripts.code_review.changes import ChangedFile, collect_changes, commentable_lines, is_skipped, make_batches
 from scripts.code_review.gemini import GeminiClient, GeminiError, json_object_text, review_batch
 from scripts.code_review.github import GitHubPoster, summary_body
 from scripts.code_review.models import Finding, GeminiAnswer, PlacedFinding, ReviewResult
-from scripts.code_review.review import load_rules, place, post, run_review
+from scripts.code_review.review import describe_failures, load_rules, place, post, run_review
 from scripts.code_review.prompt import render_batch, render_file
 from scripts.code_review.changes import Batch
-from scripts.code_review.settings import FALLBACK_MODEL, PRIMARY_MODEL, SUMMARY_MARKER
+from scripts.code_review.settings import (FALLBACK_MODEL, PRIMARY_MODEL, RETRY_WAITS_SECONDS,
+                                          REVIEW_TIME_BUDGET_SECONDS, SUMMARY_MARKER)
 
 
 def finding(**overrides) -> dict:
@@ -110,14 +110,46 @@ def test_review_batch_uses_primary_when_it_answers():
     assert len(seen) == 1
 
 
-def test_review_batch_falls_back_then_retries_after_a_pause():
+def test_review_batch_retries_a_busy_model_after_pauses():
     waits = []
-    client, seen = client_answering((429, {}), (429, {}), (200, gemini_reply([])))
+    client, seen = client_answering((503, {}), (429, {}), (200, gemini_reply([])))
     outcome = review_batch(client, "s", "u", sleep=waits.append)
-    assert outcome.model == FALLBACK_MODEL
-    assert outcome.failures == [f"{PRIMARY_MODEL}: rate limit", f"{FALLBACK_MODEL}: rate limit"]
-    assert waits == [gemini_module.RETRY_WAIT_SECONDS]
-    assert [PRIMARY_MODEL in str(r.url) for r in seen] == [True, False, False]
+    assert outcome.model == PRIMARY_MODEL
+    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error", f"{PRIMARY_MODEL}: rate limit"]
+    assert waits == list(RETRY_WAITS_SECONDS[1:3])
+    assert len(seen) == 3
+
+
+def test_review_batch_falls_back_after_three_busy_tries():
+    waits = []
+    client, seen = client_answering((503, {}), (503, {}), (503, {}), (200, gemini_reply([finding()])))
+    outcome = review_batch(client, "s", "u", sleep=waits.append)
+    assert outcome.model == FALLBACK_MODEL and len(outcome.findings) == 1
+    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error"] * 3
+    assert [PRIMARY_MODEL in str(r.url) for r in seen] == [True, True, True, False]
+    assert waits == list(RETRY_WAITS_SECONDS[1:3])  # the fallback's first try starts without a pause
+
+
+def test_review_batch_moves_on_at_once_when_a_model_is_missing():
+    client, seen = client_answering((404, {}), (200, gemini_reply([])))
+    outcome = review_batch(client, "s", "u", sleep=lambda _: None)
+    assert outcome.model == FALLBACK_MODEL and len(seen) == 2
+    assert outcome.failures == [f"{PRIMARY_MODEL}: model not available"]
+
+
+def test_review_batch_starts_no_try_after_the_deadline():
+    now = [100.0]
+    client, seen = client_answering((503, {}), (503, {}))
+    waits = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    # 15 seconds left: the first try runs, the second would have to wait 20 seconds, so it never starts
+    outcome = review_batch(client, "s", "u", sleep=sleep, clock=lambda: now[0], deadline=115.0)
+    assert outcome.model is None and len(seen) == 1 and waits == []
+    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error", f"{PRIMARY_MODEL}: out of time"]
 
 
 def test_review_batch_treats_malformed_answer_as_a_failed_try():
@@ -134,9 +166,15 @@ def test_review_batch_stops_at_once_on_a_rejected_key():
 
 
 def test_review_batch_never_raises_when_every_try_fails():
-    client, seen = client_answering((503, {}), (503, {}), (503, {}))
+    client, seen = client_answering(*[(503, {})] * 6)
     outcome = review_batch(client, "s", "u", sleep=lambda _: None)
-    assert outcome.model is None and len(outcome.failures) == 3 and len(seen) == 3
+    assert outcome.model is None and len(outcome.failures) == 6 and len(seen) == 6
+
+
+def test_describe_failures_groups_repeats_in_order():
+    failures = [f"{PRIMARY_MODEL}: Gemini server error"] * 3 + [f"{FALLBACK_MODEL}: timed out"]
+    assert describe_failures(failures) == (f"{PRIMARY_MODEL}: Gemini server error (3 times); "
+                                           f"{FALLBACK_MODEL}: timed out")
 
 
 # --- Diff lines GitHub accepts comments on (property tests) -------------------------------------------------------
@@ -281,9 +319,19 @@ def test_run_review_places_findings_on_and_off_diff_lines(repo):
 
 def test_run_review_without_a_key_or_gemini_is_reported_not_raised(repo):
     assert run_review("main", str(repo), None, None, None).status == "skipped"
-    client, _ = client_answering((429, {}), (429, {}), (429, {}))
+    client, _ = client_answering(*[(429, {})] * 3, *[(503, {})] * 3)
     result = run_review("main", str(repo), client, None, None, sleep=lambda _: None)
-    assert result.status == "unavailable" and result.status_reason == "rate limit"
+    assert result.status == "unavailable" and result.status_reason == "Gemini's servers were busy (503)"
+    assert "(3 times)" in " ".join(result.notes)
+
+
+def test_run_review_stops_starting_batches_when_out_of_time(repo):
+    # A clock that is already past the budget after the first look: no request is ever sent
+    ticks = iter([0.0] + [REVIEW_TIME_BUDGET_SECONDS + 1.0] * 20)
+    client, seen = client_answering()
+    result = run_review("main", str(repo), client, None, None, sleep=lambda _: None, clock=lambda: next(ticks))
+    assert result.status == "unavailable" and result.status_reason == "the review ran out of time"
+    assert seen == []
     assert {item.path for item in result.skipped} >= {"app.py", "old.py"}
 
 
