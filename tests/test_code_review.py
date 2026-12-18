@@ -110,24 +110,32 @@ def test_review_batch_uses_primary_when_it_answers():
     assert len(seen) == 1
 
 
-def test_review_batch_retries_a_busy_model_after_pauses():
+TRIES = len(RETRY_WAITS_SECONDS)  # tries per model
+
+
+def test_review_batch_retries_a_busy_model_after_a_pause():
     waits = []
-    client, seen = client_answering((503, {}), (429, {}), (200, gemini_reply([])))
+    client, seen = client_answering((503, {}), (200, gemini_reply([])))
     outcome = review_batch(client, "s", "u", sleep=waits.append)
     assert outcome.model == PRIMARY_MODEL
-    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error", f"{PRIMARY_MODEL}: rate limit"]
-    assert waits == list(RETRY_WAITS_SECONDS[1:3])
-    assert len(seen) == 3
+    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error"]
+    assert waits == [RETRY_WAITS_SECONDS[1]]
+    assert len(seen) == 2
 
 
-def test_review_batch_falls_back_after_three_busy_tries():
+def test_review_batch_retries_rate_limits_too():
+    client, _ = client_answering((429, {}), (200, gemini_reply([])))
+    assert review_batch(client, "s", "u", sleep=lambda _: None).model == PRIMARY_MODEL
+
+
+def test_review_batch_falls_back_after_every_busy_try():
     waits = []
-    client, seen = client_answering((503, {}), (503, {}), (503, {}), (200, gemini_reply([finding()])))
+    client, seen = client_answering(*[(503, {})] * TRIES, (200, gemini_reply([finding()])))
     outcome = review_batch(client, "s", "u", sleep=waits.append)
     assert outcome.model == FALLBACK_MODEL and len(outcome.findings) == 1
-    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error"] * 3
-    assert [PRIMARY_MODEL in str(r.url) for r in seen] == [True, True, True, False]
-    assert waits == list(RETRY_WAITS_SECONDS[1:3])  # the fallback's first try starts without a pause
+    assert outcome.failures == [f"{PRIMARY_MODEL}: Gemini server error"] * TRIES
+    assert [PRIMARY_MODEL in str(r.url) for r in seen] == [True] * TRIES + [False]
+    assert waits == list(RETRY_WAITS_SECONDS[1:])  # the fallback's first try starts without a pause
 
 
 def test_review_batch_moves_on_at_once_when_a_model_is_missing():
@@ -166,9 +174,9 @@ def test_review_batch_stops_at_once_on_a_rejected_key():
 
 
 def test_review_batch_never_raises_when_every_try_fails():
-    client, seen = client_answering(*[(503, {})] * 6)
+    client, seen = client_answering(*[(503, {})] * (2 * TRIES))
     outcome = review_batch(client, "s", "u", sleep=lambda _: None)
-    assert outcome.model is None and len(outcome.failures) == 6 and len(seen) == 6
+    assert outcome.model is None and len(outcome.failures) == 2 * TRIES and len(seen) == 2 * TRIES
 
 
 def test_describe_failures_groups_repeats_in_order():
@@ -319,10 +327,10 @@ def test_run_review_places_findings_on_and_off_diff_lines(repo):
 
 def test_run_review_without_a_key_or_gemini_is_reported_not_raised(repo):
     assert run_review("main", str(repo), None, None, None).status == "skipped"
-    client, _ = client_answering(*[(429, {})] * 3, *[(503, {})] * 3)
+    client, _ = client_answering(*[(429, {})] * TRIES, *[(503, {})] * TRIES)
     result = run_review("main", str(repo), client, None, None, sleep=lambda _: None)
     assert result.status == "unavailable" and result.status_reason == "Gemini's servers were busy (503)"
-    assert "(3 times)" in " ".join(result.notes)
+    assert f"({TRIES} times)" in " ".join(result.notes)
 
 
 def test_run_review_stops_starting_batches_when_out_of_time(repo):
@@ -409,5 +417,5 @@ def test_summary_states_unavailable_reviews_plainly():
     body = summary_body(ReviewResult(status="unavailable", status_reason="rate limit", commit="abc"))
     assert "Review unavailable: rate limit. This change was not reviewed." in body
     body = summary_body(make_result())
-    assert "Reviewed by gemini-4-hydrogen. 2 findings: 1 high, 1 low." in body
+    assert f"Reviewed by {PRIMARY_MODEL}. 2 findings: 1 high, 1 low." in body
     assert body.index("[high]") < body.index("[low]")
